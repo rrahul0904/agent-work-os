@@ -119,3 +119,7 @@ docs/                         architecture and provenance
 10. Email verification/recovery, external identity integration, invitation delivery, daemon machine identities, and full resource-level RBAC.
 
 See `docs/ARCHITECTURE.md` and `docs/PRODUCT_REVERSE_ENGINEERING.md`.
+
+## Repository ownership boundary
+
+Agent Work OS owns orchestration, governance, and reusable platform capabilities. Independent products keep their source code, tests, and product-specific evidence in their own repositories; this repository stores only integration contracts and destination mappings. See [AGENTS.md](AGENTS.md) and the [repository ownership tracker](docs/reverse-engineering/REPOSITORY_OWNERSHIP_TRACKER.md).
