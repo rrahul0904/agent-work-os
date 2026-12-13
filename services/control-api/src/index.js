@@ -10,13 +10,20 @@ import { buildProductSummary, listReceipts, loadPortfolio, rankPortfolio } from 
 import { JsonStore } from "./store.js";
 import { DomainValidationError, createWorkItem } from "../../../packages/domain/src/index.js";
 import { createWorkItemRepository } from "./work-item-store.js";
+import { CapabilityVerificationRepository } from "./capability-verification-store.js";
+import { TenantCapabilityRegistryRepository } from "./capability-registry-store.js";
+import { handleCapabilityRegistryRequest, resolveVerificationCapabilitySpec } from "./capability-registry-routes.js";
 import { IdentityError, IdentityRepository } from "./identity-store.js";
+import { createOpaqueCursorCodec, PostgresEventFanout } from "./realtime-events.js";
+import { PostgresDaemonCommandRouter } from "./daemon-command-router.js";
+import { PostgresTaskRunRepository } from "./task-run-store.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(__dirname, "../../..");
 const webRoot = path.join(projectRoot, "apps/web/public");
 const host = process.env.AGENT_WORK_OS_HOST ?? "127.0.0.1";
 const port = Number(process.env.PORT ?? process.env.AGENT_WORK_OS_PORT ?? 8787);
+const machineStaleAfterMs = Number(process.env.AGENT_WORK_OS_MACHINE_STALE_AFTER_MS ?? 45_000);
 const token = process.env.AGENT_WORK_OS_TOKEN ?? (process.env.NODE_ENV === "production" ? "" : "dev-token");
 const isProduction = process.env.NODE_ENV === "production";
 const sessionCookieName = "awos_session";
@@ -30,31 +37,199 @@ const CONTROL_PLANE_ACTOR_ID = "service_00000000-0000-4000-8000-000000000001";
 
 export async function createControlPlane() {
   if (isProduction && !process.env.DATABASE_URL) throw new Error("DATABASE_URL_required_in_production");
+  if (!Number.isFinite(machineStaleAfterMs) || machineStaleAfterMs < 1) throw new Error("AGENT_WORK_OS_MACHINE_STALE_AFTER_MS_must_be_positive");
   if (!["Strict", "Lax", "None"].includes(cookieSameSite)) throw new Error("AGENT_WORK_OS_COOKIE_SAME_SITE_must_be_Strict_Lax_or_None");
   if (cookieSameSite === "None" && !isProduction) throw new Error("cross_site_auth_cookies_require_production_secure_transport");
   const store = new JsonStore(statePath);
   await store.load();
   const workItems = createWorkItemRepository(store);
   if (typeof workItems.initialize === "function") await workItems.initialize();
+  const taskRuns = store.pool ? new PostgresTaskRunRepository(store.pool) : null;
+  await taskRuns?.initialize();
+  const capabilityVerifications = new CapabilityVerificationRepository(store);
+  await capabilityVerifications.initialize();
   if (isProduction && !store.pool) throw new Error("DATABASE_URL_required_in_production");
   const identities = store.pool ? new IdentityRepository(store.pool) : null;
   if (identities) await identities.initialize();
-  await store.initializeMachineSessionStore();
+  const capabilityRegistry = new TenantCapabilityRegistryRepository(store);
+  await capabilityRegistry.initialize();
+  const staleMachinesAtStartup = await store.initializeMachineSessionStore(machineStaleAfterMs);
+  await store.initializeShippingRunStore();
+  await store.initializeRealtimeEventStore();
   const daemonSockets = new Map();
   const clientSockets = new Map();
-
-  const broadcast = (event) => {
-    const encoded = encodeMessage(event);
-    for (const [peer, principal] of clientSockets) {
-      const organizationId = event.workItem?.organizationId ?? event.run?.organizationId ?? event.session?.organizationId ?? event.machine?.organizationId;
-      if (principal.kind === "legacy" || (organizationId && principal.organizationIds?.includes(organizationId))) peer.send(encoded);
+  const pendingDaemonCloseTasks = new Set();
+  const pendingDaemonMessageTasks = new Set();
+  const snapshotForClient = async (principal) => {
+    const sequenceCursor = eventFanout ? await eventFanout.currentCursor() : null;
+    const cursor = sequenceCursor === null ? null : cursorCodec.encode(sequenceCursor);
+    if (principal.kind === "user") {
+      principal.organizationIds = (await identities.listMemberships(principal.userId)).map((membership) => membership.organizationId);
+      return {
+        cursor,
+        sequenceCursor,
+        machines: (await Promise.all(principal.organizationIds.map((organizationId) => store.listMachinesByOrganization(organizationId)))).flat(),
+        sessions: (await Promise.all(principal.organizationIds.map((organizationId) => store.listSessionsByOrganization(organizationId)))).flat(),
+        shippingRuns: (await Promise.all(principal.organizationIds.map((organizationId) => store.listShippingRunsByOrganization(organizationId)))).flat(),
+        workItems: (await Promise.all(principal.organizationIds.map((organizationId) => workItems.listByOrganization(organizationId)))).flat(),
+        tasks: taskRuns ? (await Promise.all(principal.organizationIds.map((organizationId) => taskRuns.listTasksByOrganization(organizationId)))).flat() : [],
+        runs: taskRuns ? (await Promise.all(principal.organizationIds.map((organizationId) => taskRuns.listRunsByOrganization(organizationId)))).flat() : [],
+        capabilityVerificationRuns: (await Promise.all(principal.organizationIds.map((organizationId) => capabilityVerifications.listByOrganization(organizationId)))).flat()
+      };
+    }
+    return { cursor, sequenceCursor, machines: await store.listMachines(), sessions: await store.listSessions(), shippingRuns: await store.listShippingRuns() };
+  };
+  const finishClientResync = (peer, state, snapshot = null) => {
+    try {
+      if (snapshot) {
+        const { sequenceCursor, ...wireSnapshot } = snapshot;
+        peer.send(encodeMessage({ type: "state.snapshot", ...wireSnapshot }));
+        state.lastSentEventId = sequenceCursor;
+      }
+      while (state.pendingEvents.length) {
+        const pending = state.pendingEvents.shift();
+        if (pending.eventId !== null && state.lastSentEventId !== null && pending.eventId <= state.lastSentEventId) continue;
+        peer.send(pending.encoded);
+        if (pending.eventId !== null) state.lastSentEventId = pending.eventId;
+      }
+    } catch (error) {
+      clientSockets.delete(peer);
+      console.warn("[api] websocket resync send failed", error.message);
+      return;
+    }
+    state.resyncing = false;
+  };
+  const resyncClient = async (peer, state) => {
+    try {
+      const snapshot = await snapshotForClient(state.principal);
+      if (clientSockets.get(peer) === state) finishClientResync(peer, state, snapshot);
+    } catch (error) {
+      console.warn("[api] websocket resync failed", error.message);
+      if (clientSockets.get(peer) === state) {
+        clientSockets.delete(peer);
+        peer.close(1011, "state_resync_failed");
+      }
     }
   };
-  const sendCommand = (machineId, command) => {
+  const resyncClients = () => {
+    for (const [peer, state] of clientSockets) {
+      if (state.resyncing) continue;
+      state.resyncing = true;
+      void resyncClient(peer, state);
+    }
+  };
+
+  const broadcastLocal = (event, eventId = null) => {
+    const encoded = encodeMessage(eventId === null ? event : {
+      ...event,
+      eventId: cursorCodec.eventTag(eventId),
+      cursor: cursorCodec.encode(eventId)
+    });
+    for (const [peer, state] of clientSockets) {
+      const principal = state.principal;
+      const organizationId = event.workItem?.organizationId ?? event.task?.organizationId ?? event.capabilityVerification?.organizationId ?? event.run?.organizationId ?? event.session?.organizationId ?? event.machine?.organizationId;
+      if (principal.kind === "legacy" || (organizationId && principal.organizationIds?.includes(organizationId))) {
+        if (eventId !== null && state.lastSentEventId !== null && eventId <= state.lastSentEventId) continue;
+        if (state.resyncing) {
+          state.pendingEvents.push({ eventId, encoded });
+          continue;
+        }
+        try {
+          peer.send(encoded);
+          if (eventId !== null) state.lastSentEventId = eventId;
+        } catch (error) {
+          clientSockets.delete(peer);
+          console.warn("[api] client websocket send failed", error.message);
+        }
+      }
+    }
+  };
+  const eventFanout = store.pool ? new PostgresEventFanout(store.pool, broadcastLocal, { onGap: resyncClients }) : null;
+  const commandRouter = store.pool ? new PostgresDaemonCommandRouter(store.pool, {
+    getConnectedMachineIds: () => [...daemonSockets.keys()],
+    getPeer: (machineId) => daemonSockets.get(machineId),
+    onAcknowledged: async (command, receipt) => {
+      if (receipt.ok) return;
+      const error = String(receipt.error ?? "daemon_command_failed").slice(0, 2_000);
+      if (command.action === "session.start") {
+        const session = await store.getSession(command.sessionId);
+        if (!session) return;
+        const failureEvent = { kind: "status", status: "failed", error, message: error, commandId: command.commandId, at: new Date().toISOString() };
+        const updated = await store.addEvent(session.id, failureEvent);
+        if (updated) broadcast({ type: "session.updated", session: updated });
+        const verification = await capabilityVerifications.updateFromSessionEvent(session.id, failureEvent);
+        if (verification) broadcast({ type: "capability.verification.updated", capabilityVerification: verification });
+      } else if (command.action === "session.message" || command.action === "session.interrupt") {
+        const session = await store.getSession(command.sessionId);
+        if (!session) return;
+        const updated = await store.addEvent(session.id, { kind: "error", message: error, commandId: command.commandId, at: new Date().toISOString() });
+        if (updated) broadcast({ type: "session.updated", session: updated });
+      } else if (command.action === "shipping.start") {
+        const run = await store.getShippingRun(command.payload?.runId);
+        if (!run || run.state !== "QUEUED") return;
+        const updated = await store.upsertShippingRun({ ...run, state: "FAILED", fatalError: error, updatedAt: new Date().toISOString() });
+        if (updated) broadcast({ type: "shipping.run.updated", run: updated });
+      }
+    }
+  }) : null;
+  const cursorCodec = eventFanout
+    ? createOpaqueCursorCodec(process.env.AGENT_WORK_OS_EVENT_CURSOR_SECRET ?? process.env.DATABASE_URL)
+    : null;
+  const replayClient = async (peer, state, cursor) => {
+    try {
+      const history = await eventFanout.replayAfter(cursor);
+      if (clientSockets.get(peer) !== state) return;
+      if (history.gap) return void resyncClient(peer, state);
+      if (state.principal.kind === "user") {
+        state.principal.organizationIds = (await identities.listMemberships(state.principal.userId)).map((membership) => membership.organizationId);
+      }
+      for (const { eventId, event } of history.rows) {
+        const organizationId = event.workItem?.organizationId ?? event.task?.organizationId ?? event.capabilityVerification?.organizationId ?? event.run?.organizationId ?? event.session?.organizationId ?? event.machine?.organizationId;
+        if (state.principal.kind === "legacy" || (organizationId && state.principal.organizationIds?.includes(organizationId))) {
+          if (eventId <= state.lastSentEventId) continue;
+          peer.send(encodeMessage({ ...event, eventId: cursorCodec.eventTag(eventId), cursor: cursorCodec.encode(eventId) }));
+          state.lastSentEventId = eventId;
+        }
+      }
+      peer.send(encodeMessage({ type: "realtime.cursor", cursor: cursorCodec.encode(history.cursor) }));
+      state.lastSentEventId = Math.max(state.lastSentEventId ?? 0, history.cursor);
+      const laterEvents = state.pendingEvents.filter((entry) => entry.eventId === null || entry.eventId > history.cursor);
+      state.pendingEvents.length = 0;
+      for (const entry of laterEvents) {
+        if (entry.eventId !== null && state.lastSentEventId !== null && entry.eventId <= state.lastSentEventId) continue;
+        peer.send(entry.encoded);
+        if (entry.eventId !== null) state.lastSentEventId = entry.eventId;
+      }
+      state.resyncing = false;
+    } catch (error) {
+      console.warn("[api] websocket replay failed", error.message);
+      if (clientSockets.get(peer) === state) {
+        clientSockets.delete(peer);
+        peer.close(1011, "event_replay_failed");
+      }
+    }
+  };
+  await eventFanout?.start();
+  await commandRouter?.start();
+  const broadcast = (event) => {
+    if (eventFanout) {
+      try { eventFanout.publish(event); }
+      catch (error) { console.warn("[api] realtime event enqueue failed", error.message); }
+    } else broadcastLocal(event);
+  };
+  for (const machine of staleMachinesAtStartup) broadcast({ type: "machine.updated", machine });
+  const sendCommand = async (machineId, command) => {
+    if (commandRouter) return commandRouter.enqueue(machineId, command);
     const peer = daemonSockets.get(machineId);
     if (!peer || peer.closed) throw new Error(`Machine ${machineId} is not connected`);
     peer.send(encodeMessage(command));
   };
+  const machineStaleTimer = setInterval(() => {
+    void store.markStaleMachines(machineStaleAfterMs).then((machines) => {
+      for (const machine of machines) broadcast({ type: "machine.updated", machine });
+    }).catch((error) => console.warn("[api] stale machine reconciliation failed", error.message));
+  }, Math.max(1_000, Math.min(15_000, machineStaleAfterMs / 3)));
+  machineStaleTimer.unref?.();
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -64,7 +239,8 @@ export async function createControlPlane() {
       if (req.method === "GET" && url.pathname === "/health") return json(res, 200, { ok: true, product: "agent-work-os", protocolVersion: PROTOCOL_VERSION });
       if (req.method === "GET" && url.pathname === "/readyz") {
         if (store.pool) await store.pool.query("SELECT 1");
-        return json(res, 200, { ok: true, database: store.pool ? "ready" : "local" });
+        const ready = !eventFanout || eventFanout.ready;
+        return json(res, ready ? 200 : 503, { ok: ready, database: store.pool ? "ready" : "local", eventFanout: eventFanout ? (ready ? "ready" : "connecting") : "local" });
       }
       const isPublicAuthRoute = req.method === "POST" && ["/api/auth/register", "/api/auth/login"].includes(url.pathname);
       let principal = null;
@@ -105,7 +281,7 @@ export async function createControlPlane() {
       if (req.method === "POST" && url.pathname === "/api/auth/logout" && principal.kind === "user") {
         const rawToken = readCookie(req, sessionCookieName);
         await identities.revokeSession(rawToken);
-        for (const [peer, client] of clientSockets) if (client.sessionId === principal.sessionId) peer.close(1008, "session_revoked");
+        for (const [peer, state] of clientSockets) if (state.principal.sessionId === principal.sessionId) peer.close(1008, "session_revoked");
         clearAuthCookies(res);
         return json(res, 200, { ok: true });
       }
@@ -154,11 +330,112 @@ export async function createControlPlane() {
         const body = await readJson(req);
         const membership = await identities.acceptInvitation(body.token, principal.userId);
         const organizationIds = (await identities.listMemberships(principal.userId)).map((entry) => entry.organizationId);
-        for (const client of clientSockets.values()) if (client.userId === principal.userId) client.organizationIds = organizationIds;
+        for (const state of clientSockets.values()) if (state.principal.userId === principal.userId) state.principal.organizationIds = organizationIds;
         return json(res, 200, { membership });
       }
 
-      if (req.method === "GET" && url.pathname === "/api/state") return json(res, 200, { machines: await store.listMachines(), sessions: await store.listSessions(), shippingRuns: store.listShippingRuns() });
+      if (req.method === "GET" && url.pathname === "/api/state") return json(res, 200, { machines: await store.listMachines(), sessions: await store.listSessions(), shippingRuns: await store.listShippingRuns() });
+      if (await handleCapabilityRegistryRequest({ req, res, url, principal, identities, registry: capabilityRegistry, readJson, json })) return;
+      if (req.method === "GET" && url.pathname === "/api/capability-verifications" && principal.kind === "user") {
+        const organizationId = url.searchParams.get("organizationId");
+        if (!organizationId) return json(res, 400, { error: "organization_id_required" });
+        if (!(await identities.getMembership(principal.userId, organizationId))) return json(res, 404, { error: "organization_not_found" });
+        return json(res, 200, { runs: await capabilityVerifications.listByOrganization(organizationId) });
+      }
+      if (req.method === "POST" && url.pathname === "/api/capability-verifications" && principal.kind === "user") {
+        const body = await readJson(req);
+        if (!body.organizationId || !body.machineId || !body.cwd || (!body.spec && !body.capabilitySlug)) return json(res, 400, { error: "organizationId, machineId, cwd and spec or capabilitySlug are required" });
+        if (body.approveWrite !== true) return json(res, 400, { error: "approveWrite_true_required" });
+        const membership = await identities.getMembership(principal.userId, body.organizationId);
+        if (!membership) return json(res, 404, { error: "organization_not_found" });
+        if (membership.role === "viewer") return json(res, 403, { error: "organization_permission_denied" });
+        const machine = await store.getMachine(body.machineId);
+        if (!machine || machine.organizationId !== body.organizationId || machine.status !== "online") return json(res, 409, { error: "machine_not_available_in_organization" });
+        if (!machine.capabilities?.some((capability) => capability.name === "capability-verify")) return json(res, 400, { error: "capability_verification_not_available" });
+        const spec = await resolveVerificationCapabilitySpec(capabilityRegistry, body.organizationId, body);
+        if (!spec) return json(res, 404, { error: "capability_not_found" });
+        const harnessId = body.harnessId ?? "codex";
+        const mode = body.mode ?? "artifact-context";
+        if (harnessId !== "codex") return json(res, 400, { error: "capability_verification_harness_not_supported" });
+        if (!["artifact-context", "native-discovery"].includes(mode)) return json(res, 400, { error: "capability_verification_mode_invalid" });
+        const now = new Date().toISOString();
+        const sessionId = crypto.randomUUID();
+        const runId = `run_${crypto.randomUUID()}`;
+        const prompt = JSON.stringify({
+          mode,
+          harnessId,
+          approveWrite: true,
+          spec,
+          ...(body.targetRoot ? { targetRoot: body.targetRoot } : {}),
+          ...(body.allowDegraded === true ? { allowDegraded: true } : {})
+        });
+        const session = {
+          id: sessionId,
+          organizationId: body.organizationId,
+          createdBy: principal.userId,
+          machineId: body.machineId,
+          cwd: body.cwd,
+          agent: "capability-verify",
+          status: "queued",
+          createdAt: now,
+          updatedAt: now,
+          messages: [{ id: crypto.randomUUID(), role: "user", text: `Verify ${spec.metadata.slug}@${spec.version} on ${harnessId} using ${mode}`, createdAt: now }],
+          events: []
+        };
+        const run = {
+          id: runId,
+          organizationId: body.organizationId,
+          machineId: body.machineId,
+          sessionId,
+          createdBy: principal.userId,
+          capabilityId: spec.id,
+          capabilityVersion: spec.version,
+          capabilitySlug: spec.metadata.slug,
+          harnessId,
+          mode,
+          cwd: body.cwd,
+          status: "queued",
+          receipt: null,
+          createdAt: now,
+          updatedAt: now
+        };
+        const command = { type: "server.command", commandId: crypto.randomUUID(), sessionId, action: "session.start", payload: { cwd: body.cwd, agent: "capability-verify", prompt } };
+        const created = await capabilityVerifications.createWithSession(run, session, command);
+        if (!commandRouter) {
+          try { await sendCommand(body.machineId, command); }
+          catch (error) {
+            const failureEvent = { kind: "status", status: "failed", message: error.message, at: new Date().toISOString() };
+            const failedSession = await store.addEvent(sessionId, failureEvent);
+            const failedRun = await capabilityVerifications.updateFromSessionEvent(sessionId, failureEvent);
+            if (failedSession) broadcast({ type: "session.updated", session: failedSession });
+            if (failedRun) broadcast({ type: "capability.verification.updated", capabilityVerification: failedRun });
+            return json(res, 409, { error: error.message, run: failedRun ?? created });
+          }
+        }
+        broadcast({ type: "session.updated", session });
+        broadcast({ type: "capability.verification.updated", capabilityVerification: created });
+        return json(res, 202, created);
+      }
+      const capabilityVerificationInterruptMatch = url.pathname.match(/^\/api\/capability-verifications\/([^/]+)\/interrupt$/);
+      if (req.method === "POST" && capabilityVerificationInterruptMatch && principal.kind === "user") {
+        const body = await readJson(req);
+        const organizationId = body.organizationId;
+        if (!organizationId || !(await identities.getMembership(principal.userId, organizationId))) return json(res, 404, { error: "capability_verification_not_found" });
+        const membership = await identities.getMembership(principal.userId, organizationId);
+        if (membership.role === "viewer") return json(res, 403, { error: "organization_permission_denied" });
+        const run = await capabilityVerifications.get(decodeURIComponent(capabilityVerificationInterruptMatch[1]), organizationId);
+        if (!run) return json(res, 404, { error: "capability_verification_not_found" });
+        try { await sendCommand(run.machineId, { type: "server.command", commandId: crypto.randomUUID(), sessionId: run.sessionId, action: "session.interrupt" }); }
+        catch (error) { return json(res, 409, { error: error.message }); }
+        return json(res, 202, { ok: true, runId: run.id, sessionId: run.sessionId });
+      }
+      const capabilityVerificationMatch = url.pathname.match(/^\/api\/capability-verifications\/([^/]+)$/);
+      if (req.method === "GET" && capabilityVerificationMatch && principal.kind === "user") {
+        const organizationId = url.searchParams.get("organizationId");
+        if (!organizationId || !(await identities.getMembership(principal.userId, organizationId))) return json(res, 404, { error: "capability_verification_not_found" });
+        const run = await capabilityVerifications.get(decodeURIComponent(capabilityVerificationMatch[1]), organizationId);
+        return run ? json(res, 200, run) : json(res, 404, { error: "capability_verification_not_found" });
+      }
       if (req.method === "GET" && url.pathname === "/api/work-items") {
         const organizationId = url.searchParams.get("organizationId");
         if (!organizationId) return json(res, 400, { error: "organization_id_required" });
@@ -225,6 +502,117 @@ export async function createControlPlane() {
         const item = await workItems.get(decodeURIComponent(workItemMatch[1]), organizationId);
         return item ? json(res, 200, item) : json(res, 404, { error: "work_item_not_found" });
       }
+      if (req.method === "GET" && url.pathname === "/api/tasks") {
+        if (!taskRuns) return json(res, 503, { error: "task_run_store_requires_postgres" });
+        const organizationId = url.searchParams.get("organizationId");
+        if (!organizationId) return json(res, 400, { error: "organization_id_required" });
+        if (principal.kind === "user" && !(await identities.getMembership(principal.userId, organizationId))) return json(res, 404, { error: "organization_not_found" });
+        return json(res, 200, { tasks: await taskRuns.listTasksByOrganization(organizationId) });
+      }
+      const workItemTasksMatch = url.pathname.match(/^\/api\/work-items\/([^/]+)\/tasks$/);
+      if (req.method === "POST" && workItemTasksMatch) {
+        if (!taskRuns) return json(res, 503, { error: "task_run_store_requires_postgres" });
+        const body = await readJson(req);
+        if (!body.organizationId || !body.commandId || !body.id || !body.title) return json(res, 400, { error: "organizationId, id, commandId and title are required" });
+        const membership = principal.kind === "user" ? await identities.getMembership(principal.userId, body.organizationId) : null;
+        if (principal.kind === "user" && !membership) return json(res, 404, { error: "organization_not_found" });
+        if (membership?.role === "viewer") return json(res, 403, { error: "organization_permission_denied" });
+        const actorId = principal.kind === "user" ? principal.userId : CONTROL_PLANE_ACTOR_ID;
+        const workItemId = decodeURIComponent(workItemTasksMatch[1]);
+        const parent = await workItems.get(workItemId, body.organizationId);
+        if (!parent) return json(res, 404, { error: "work_item_not_found" });
+        const result = await taskRuns.createTask({
+          id: body.id, organizationId: body.organizationId, workItemId,
+          title: body.title, description: body.description ?? "", createdBy: actorId
+        }, { commandId: body.commandId, actorId });
+        broadcast({ type: "task.updated", task: result.task });
+        return json(res, result.replayed ? 200 : 201, result);
+      }
+      const taskMatch = url.pathname.match(/^\/api\/tasks\/([^/]+)$/);
+      if (req.method === "GET" && taskMatch) {
+        if (!taskRuns) return json(res, 503, { error: "task_run_store_requires_postgres" });
+        const organizationId = url.searchParams.get("organizationId");
+        if (!organizationId) return json(res, 400, { error: "organization_id_required" });
+        if (principal.kind === "user" && !(await identities.getMembership(principal.userId, organizationId))) return json(res, 404, { error: "organization_not_found" });
+        const task = await taskRuns.getTask(decodeURIComponent(taskMatch[1]), organizationId);
+        return task ? json(res, 200, task) : json(res, 404, { error: "task_not_found" });
+      }
+      const taskEventsMatch = url.pathname.match(/^\/api\/tasks\/([^/]+)\/events$/);
+      if (req.method === "GET" && taskEventsMatch) {
+        if (!taskRuns) return json(res, 503, { error: "task_run_store_requires_postgres" });
+        const organizationId = url.searchParams.get("organizationId");
+        if (!organizationId) return json(res, 400, { error: "organization_id_required" });
+        if (principal.kind === "user" && !(await identities.getMembership(principal.userId, organizationId))) return json(res, 404, { error: "organization_not_found" });
+        const taskId = decodeURIComponent(taskEventsMatch[1]);
+        if (!(await taskRuns.getTask(taskId, organizationId))) return json(res, 404, { error: "task_not_found" });
+        return json(res, 200, { events: await taskRuns.listTaskEvents(taskId, organizationId) });
+      }
+      const taskRunsMatch = url.pathname.match(/^\/api\/tasks\/([^/]+)\/runs$/);
+      if (req.method === "GET" && taskRunsMatch) {
+        if (!taskRuns) return json(res, 503, { error: "task_run_store_requires_postgres" });
+        const organizationId = url.searchParams.get("organizationId");
+        if (!organizationId) return json(res, 400, { error: "organization_id_required" });
+        if (principal.kind === "user" && !(await identities.getMembership(principal.userId, organizationId))) return json(res, 404, { error: "organization_not_found" });
+        const taskId = decodeURIComponent(taskRunsMatch[1]);
+        if (!(await taskRuns.getTask(taskId, organizationId))) return json(res, 404, { error: "task_not_found" });
+        return json(res, 200, { runs: await taskRuns.listRunsByTask(taskId, organizationId) });
+      }
+      if (req.method === "POST" && taskRunsMatch) {
+        if (!taskRuns) return json(res, 503, { error: "task_run_store_requires_postgres" });
+        const body = await readJson(req);
+        if (!body.organizationId || !body.commandId || !body.runId) return json(res, 400, { error: "organizationId, runId and commandId are required" });
+        const membership = principal.kind === "user" ? await identities.getMembership(principal.userId, body.organizationId) : null;
+        if (principal.kind === "user" && !membership) return json(res, 404, { error: "organization_not_found" });
+        if (membership?.role === "viewer") return json(res, 403, { error: "organization_permission_denied" });
+        const actorId = principal.kind === "user" ? principal.userId : CONTROL_PLANE_ACTOR_ID;
+        const result = await taskRuns.createRun(decodeURIComponent(taskRunsMatch[1]), {
+          organizationId: body.organizationId, runId: body.runId, commandId: body.commandId, actorId
+        });
+        if (!result) return json(res, 404, { error: "task_not_found" });
+        broadcast({ type: "task.updated", task: result.task });
+        broadcast({ type: "run.updated", run: result.run });
+        return json(res, result.replayed ? 200 : 201, result);
+      }
+      const runMatch = url.pathname.match(/^\/api\/runs\/([^/]+)$/);
+      if (req.method === "GET" && runMatch) {
+        if (!taskRuns) return json(res, 503, { error: "task_run_store_requires_postgres" });
+        const organizationId = url.searchParams.get("organizationId");
+        if (!organizationId) return json(res, 400, { error: "organization_id_required" });
+        if (principal.kind === "user" && !(await identities.getMembership(principal.userId, organizationId))) return json(res, 404, { error: "organization_not_found" });
+        const run = await taskRuns.getRun(decodeURIComponent(runMatch[1]), organizationId);
+        return run ? json(res, 200, run) : json(res, 404, { error: "run_not_found" });
+      }
+      const runEventsMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/events$/);
+      if (req.method === "GET" && runEventsMatch) {
+        if (!taskRuns) return json(res, 503, { error: "task_run_store_requires_postgres" });
+        const organizationId = url.searchParams.get("organizationId");
+        if (!organizationId) return json(res, 400, { error: "organization_id_required" });
+        if (principal.kind === "user" && !(await identities.getMembership(principal.userId, organizationId))) return json(res, 404, { error: "organization_not_found" });
+        const runId = decodeURIComponent(runEventsMatch[1]);
+        if (!(await taskRuns.getRun(runId, organizationId))) return json(res, 404, { error: "run_not_found" });
+        return json(res, 200, { events: await taskRuns.listRunEvents(runId, organizationId) });
+      }
+      const runTransitionMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/transitions$/);
+      if (req.method === "POST" && runTransitionMatch) {
+        if (!taskRuns) return json(res, 503, { error: "task_run_store_requires_postgres" });
+        const body = await readJson(req);
+        if (!body.organizationId || !body.commandId || !Number.isSafeInteger(body.expectedVersion) || !body.to) {
+          return json(res, 400, { error: "organizationId, commandId, expectedVersion and to are required" });
+        }
+        const membership = principal.kind === "user" ? await identities.getMembership(principal.userId, body.organizationId) : null;
+        if (principal.kind === "user" && !membership) return json(res, 404, { error: "organization_not_found" });
+        if (membership?.role === "viewer") return json(res, 403, { error: "organization_permission_denied" });
+        if (body.to !== "CANCELLED") return json(res, 403, { error: "run_state_worker_managed" });
+        const actorId = principal.kind === "user" ? principal.userId : CONTROL_PLANE_ACTOR_ID;
+        const result = await taskRuns.transitionRun(decodeURIComponent(runTransitionMatch[1]), {
+          organizationId: body.organizationId, commandId: body.commandId, actorId,
+          expectedVersion: body.expectedVersion, to: body.to, allowedFrom: ["QUEUED"]
+        });
+        if (!result) return json(res, 404, { error: "run_not_found" });
+        broadcast({ type: "run.updated", run: result.run });
+        broadcast({ type: "task.updated", task: result.task });
+        return json(res, 200, result);
+      }
       if (req.method === "GET" && url.pathname === "/api/product") {
         const [portfolio, committedReceipts] = await Promise.all([loadPortfolio(portfolioPath), listReceipts(receiptsRoot)]);
         const [runs, machines, sessions] = await Promise.all([Promise.resolve(store.listShippingRuns()), store.listMachines(), store.listSessions()]);
@@ -234,10 +622,19 @@ export async function createControlPlane() {
       if (req.method === "GET" && url.pathname === "/api/portfolio") return json(res, 200, { projects: rankPortfolio(await loadPortfolio(portfolioPath)) });
       if (req.method === "GET" && url.pathname === "/api/receipts") return json(res, 200, { receipts: await listReceipts(receiptsRoot) });
       if (req.method === "GET" && url.pathname === "/api/shipping/example") return json(res, 200, JSON.parse(await readFile(exampleContractPath, "utf8")));
-      if (req.method === "GET" && url.pathname === "/api/shipping/runs" && principal.kind === "legacy") return json(res, 200, { runs: store.listShippingRuns() });
+      if (req.method === "GET" && url.pathname === "/api/shipping/runs" && principal.kind === "legacy") return json(res, 200, { runs: await store.listShippingRuns() });
+      if (req.method === "GET" && url.pathname === "/api/shipping/runs" && principal.kind === "user") {
+        const organizationId = url.searchParams.get("organizationId");
+        if (!organizationId) return json(res, 400, { error: "organization_id_required" });
+        if (!(await identities.getMembership(principal.userId, organizationId))) return json(res, 404, { error: "organization_not_found" });
+        return json(res, 200, { runs: await store.listShippingRunsByOrganization(organizationId) });
+      }
       const shippingRunMatch = url.pathname.match(/^\/api\/shipping\/runs\/([^/]+)$/);
       if (req.method === "GET" && shippingRunMatch) {
-        const run = store.getShippingRun(decodeURIComponent(shippingRunMatch[1]));
+        const organizationId = principal.kind === "user" ? url.searchParams.get("organizationId") : null;
+        if (principal.kind === "user" && (!organizationId || !(await identities.getMembership(principal.userId, organizationId)))) return json(res, 404, { error: "shipping_run_not_found" });
+        const run = await store.getShippingRun(decodeURIComponent(shippingRunMatch[1]), organizationId);
+        if (principal.kind === "user" && run?.organizationId !== organizationId) return json(res, 404, { error: "shipping_run_not_found" });
         return run ? json(res, 200, run) : json(res, 404, { error: "shipping_run_not_found" });
       }
       if (req.method === "POST" && url.pathname === "/api/shipping/contracts/validate") {
@@ -245,19 +642,29 @@ export async function createControlPlane() {
         const result = validateShippingContract(body.contract ?? body);
         return json(res, result.valid ? 200 : 400, result);
       }
-      if (req.method === "POST" && url.pathname === "/api/shipping/runs" && principal.kind === "legacy") {
+      if (req.method === "POST" && url.pathname === "/api/shipping/runs" && ["legacy", "user"].includes(principal.kind)) {
         const body = await readJson(req);
+        let organizationId = null;
+        if (principal.kind === "user") {
+          organizationId = body.organizationId;
+          if (!organizationId) return json(res, 400, { error: "organization_id_required" });
+          const membership = await identities.getMembership(principal.userId, organizationId);
+          if (!membership) return json(res, 404, { error: "organization_not_found" });
+          if (membership.role === "viewer") return json(res, 403, { error: "organization_permission_denied" });
+        }
         const machine = await store.getMachine(body.machineId);
+        if (organizationId && (!machine || machine.organizationId !== organizationId)) return json(res, 404, { error: "machine_not_found" });
         if (!machine || machine.status !== "online") return json(res, 409, { error: "machine_not_online" });
         if (!machine.shipping?.enabled) return json(res, 409, { error: "shipping_not_enabled_on_machine" });
         const validation = validateShippingContract(body.contract);
         if (!validation.valid) return json(res, 400, { error: "shipping_contract_invalid", details: validation.errors });
         const runId = body.runId?.trim() || `ship-${crypto.randomUUID()}`;
-        if (store.getShippingRun(runId)) return json(res, 409, { error: "shipping_run_exists" });
+        if (await store.getShippingRun(runId)) return json(res, 409, { error: "shipping_run_exists" });
         const now = new Date().toISOString();
         let queued = {
           version: "shipping-run-remote/v1",
           runId,
+          ...(organizationId ? { organizationId, createdBy: principal.userId } : {}),
           machineId: machine.id,
           projectId: body.contract.project.id,
           releaseVersion: body.contract.release.version,
@@ -270,14 +677,18 @@ export async function createControlPlane() {
           deployedSha: null,
           events: []
         };
-        await store.upsertShippingRun(queued); broadcast({ type: "shipping.run.updated", run: queued });
-        try {
-          sendCommand(machine.id, { type: "server.command", commandId: crypto.randomUUID(), sessionId: `shipping:${runId}`, action: "shipping.start", payload: { runId, contract: body.contract } });
-        } catch (error) {
-          queued = { ...queued, state: "FAILED", fatalError: error.message, updatedAt: new Date().toISOString() };
-          await store.upsertShippingRun(queued); broadcast({ type: "shipping.run.updated", run: queued });
-          return json(res, 409, { error: error.message, run: queued });
+        const command = { type: "server.command", commandId: crypto.randomUUID(), sessionId: `shipping:${runId}`, action: "shipping.start", payload: { runId, contract: body.contract } };
+        if (commandRouter) queued = await store.upsertShippingRunWithCommand(queued, command);
+        else {
+          queued = await store.upsertShippingRun(queued);
+          try { await sendCommand(machine.id, command); }
+          catch (error) {
+            queued = { ...queued, state: "FAILED", fatalError: error.message, updatedAt: new Date().toISOString() };
+            queued = await store.upsertShippingRun(queued); broadcast({ type: "shipping.run.updated", run: queued });
+            return json(res, 409, { error: error.message, run: queued });
+          }
         }
+        broadcast({ type: "shipping.run.updated", run: queued });
         return json(res, 202, queued);
       }
 
@@ -294,9 +705,14 @@ export async function createControlPlane() {
         if (!machine.capabilities.some((c) => c.name === body.agent)) return json(res, 400, { error: "agent_not_available" });
         const now = new Date().toISOString();
         const session = { id: crypto.randomUUID(), machineId: body.machineId, cwd: body.cwd, agent: body.agent, model: body.model || undefined, status: "queued", createdAt: now, updatedAt: now, messages: [{ id: crypto.randomUUID(), role: "user", text: body.prompt.trim(), createdAt: now }], events: [] };
-        await store.createSession(session); broadcast({ type: "session.updated", session });
-        try { sendCommand(body.machineId, { type: "server.command", commandId: crypto.randomUUID(), sessionId: session.id, action: "session.start", payload: { cwd: body.cwd, agent: body.agent, model: body.model || undefined, prompt: body.prompt.trim() } }); }
-        catch (error) { const failed = await store.setSessionStatus(session.id, "failed"); broadcast({ type: "session.updated", session: failed }); return json(res, 409, { error: error.message, session: failed }); }
+        const command = { type: "server.command", commandId: crypto.randomUUID(), sessionId: session.id, action: "session.start", payload: { cwd: body.cwd, agent: body.agent, model: body.model || undefined, prompt: body.prompt.trim() } };
+        if (commandRouter) await store.createSessionWithCommand(session, command);
+        else {
+          await store.createSession(session);
+          try { await sendCommand(body.machineId, command); }
+          catch (error) { const failed = await store.setSessionStatus(session.id, "failed"); broadcast({ type: "session.updated", session: failed }); return json(res, 409, { error: error.message, session: failed }); }
+        }
+        broadcast({ type: "session.updated", session });
         return json(res, 201, session);
       }
       const messageMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/messages$/);
@@ -305,15 +721,20 @@ export async function createControlPlane() {
         if (!session) return json(res, 404, { error: "session_not_found" });
         const body = await readJson(req); const text = body.text?.trim();
         if (!text) return json(res, 400, { error: "text is required" });
-        const updated = await store.addMessage(session.id, { id: crypto.randomUUID(), role: "user", text, createdAt: new Date().toISOString() }); broadcast({ type: "session.updated", session: updated });
-        try { sendCommand(session.machineId, { type: "server.command", commandId: crypto.randomUUID(), sessionId: session.id, action: "session.message", payload: { prompt: text } }); }
-        catch (error) { return json(res, 409, { error: error.message }); }
+        const message = { id: crypto.randomUUID(), role: "user", text, createdAt: new Date().toISOString() };
+        const command = { type: "server.command", commandId: crypto.randomUUID(), sessionId: session.id, action: "session.message", payload: { prompt: text } };
+        const updated = commandRouter ? await store.addMessageWithCommand(session.id, message, command) : await store.addMessage(session.id, message);
+        broadcast({ type: "session.updated", session: updated });
+        if (!commandRouter) {
+          try { await sendCommand(session.machineId, command); }
+          catch (error) { return json(res, 409, { error: error.message }); }
+        }
         return json(res, 202, updated);
       }
       const interruptMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/interrupt$/);
       if (req.method === "POST" && interruptMatch && principal.kind === "legacy") {
         const session = await store.getSession(decodeURIComponent(interruptMatch[1])); if (!session) return json(res, 404, { error: "session_not_found" });
-        try { sendCommand(session.machineId, { type: "server.command", commandId: crypto.randomUUID(), sessionId: session.id, action: "session.interrupt" }); }
+        try { await sendCommand(session.machineId, { type: "server.command", commandId: crypto.randomUUID(), sessionId: session.id, action: "session.interrupt" }); }
         catch (error) { return json(res, 409, { error: error.message }); }
         return json(res, 202, { ok: true });
       }
@@ -347,10 +768,14 @@ export async function createControlPlane() {
           status: "queued", createdAt: now, updatedAt: now,
           messages: [{ id: crypto.randomUUID(), role: "user", text: body.prompt.trim(), createdAt: now }], events: []
         };
-        await store.createSession(session);
+        const command = { type: "server.command", commandId: crypto.randomUUID(), sessionId: session.id, action: "session.start", payload: { cwd: body.cwd, agent: body.agent, model: body.model || undefined, prompt: body.prompt.trim() } };
+        if (commandRouter) await store.createSessionWithCommand(session, command);
+        else {
+          await store.createSession(session);
+          try { await sendCommand(body.machineId, command); }
+          catch (error) { const failed = await store.setSessionStatus(session.id, "failed"); broadcast({ type: "session.updated", session: failed }); return json(res, 409, { error: error.message, session: failed }); }
+        }
         broadcast({ type: "session.updated", session });
-        try { sendCommand(body.machineId, { type: "server.command", commandId: crypto.randomUUID(), sessionId: session.id, action: "session.start", payload: { cwd: body.cwd, agent: body.agent, model: body.model || undefined, prompt: body.prompt.trim() } }); }
-        catch (error) { const failed = await store.setSessionStatus(session.id, "failed"); broadcast({ type: "session.updated", session: failed }); return json(res, 409, { error: error.message, session: failed }); }
         return json(res, 201, session);
       }
       const scopedSessionMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)$/);
@@ -376,10 +801,14 @@ export async function createControlPlane() {
         if (machine?.organizationId !== session.organizationId) return json(res, 409, { error: "session_machine_organization_mismatch" });
         const body = await readJson(req); const message = body.text?.trim();
         if (!message) return json(res, 400, { error: "text is required" });
-        const updated = await store.addMessage(session.id, { id: crypto.randomUUID(), role: "user", text: message, createdAt: new Date().toISOString() });
+        const userMessage = { id: crypto.randomUUID(), role: "user", text: message, createdAt: new Date().toISOString() };
+        const command = { type: "server.command", commandId: crypto.randomUUID(), sessionId: session.id, action: "session.message", payload: { prompt: message } };
+        const updated = commandRouter ? await store.addMessageWithCommand(session.id, userMessage, command) : await store.addMessage(session.id, userMessage);
         broadcast({ type: "session.updated", session: updated });
-        try { sendCommand(session.machineId, { type: "server.command", commandId: crypto.randomUUID(), sessionId: session.id, action: "session.message", payload: { prompt: message } }); }
-        catch (error) { return json(res, 409, { error: error.message }); }
+        if (!commandRouter) {
+          try { await sendCommand(session.machineId, command); }
+          catch (error) { return json(res, 409, { error: error.message }); }
+        }
         return json(res, 202, updated);
       }
       const sessionInterruptMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/interrupt$/);
@@ -390,14 +819,14 @@ export async function createControlPlane() {
         if (membership.role === "viewer") return json(res, 403, { error: "organization_permission_denied" });
         const machine = await store.getMachine(session.machineId);
         if (machine?.organizationId !== session.organizationId) return json(res, 409, { error: "session_machine_organization_mismatch" });
-        try { sendCommand(session.machineId, { type: "server.command", commandId: crypto.randomUUID(), sessionId: session.id, action: "session.interrupt" }); }
+        try { await sendCommand(session.machineId, { type: "server.command", commandId: crypto.randomUUID(), sessionId: session.id, action: "session.interrupt" }); }
         catch (error) { return json(res, 409, { error: error.message }); }
         return json(res, 202, { ok: true });
       }
       return json(res, 404, { error: "not_found" });
     } catch (error) {
       const status = error instanceof IdentityError ? error.status
-        : error.code === "work_item_version_conflict" || error.code === "idempotency_key_conflict" || error.code === "work_item_already_exists" ? 409
+        : error.code === "work_item_version_conflict" || error.code === "idempotency_key_conflict" || error.code === "work_item_already_exists" || error.code === "run_version_conflict" ? 409
         : error instanceof DomainValidationError ? 400
           : error instanceof SyntaxError ? 400
             : error.statusCode ?? 500;
@@ -436,27 +865,28 @@ export async function createControlPlane() {
         peer.on("close", () => clearTimeout(daemonAuthTimeout));
       }
       if (role === "client") {
-        clientSockets.set(peer, clientPrincipal);
+        const requestedCursor = url.searchParams.get("cursor");
+        const clientCursor = requestedCursor === null ? null : cursorCodec?.decode(requestedCursor) ?? null;
+        const clientState = { principal: clientPrincipal, resyncing: true, pendingEvents: [], lastSentEventId: clientCursor };
+        clientSockets.set(peer, clientState);
+        peer.on("error", (error) => {
+          clientSockets.delete(peer);
+          console.warn("[api] client websocket peer error", error.message);
+        });
         if (clientPrincipal.kind === "user") {
           const remaining = Math.max(0, Date.parse(clientPrincipal.expiresAt) - Date.now());
           const expiry = setTimeout(() => peer.close(1008, "session_expired"), remaining);
           expiry.unref?.();
           peer.on("close", () => clearTimeout(expiry));
         }
-        const state = clientPrincipal.kind === "user"
-          ? {
-              machines: (await Promise.all(clientPrincipal.organizationIds.map((organizationId) => store.listMachinesByOrganization(organizationId)))).flat(),
-              sessions: (await Promise.all(clientPrincipal.organizationIds.map((organizationId) => store.listSessionsByOrganization(organizationId)))).flat(),
-              shippingRuns: store.listShippingRuns().filter((run) => clientPrincipal.organizationIds.includes(run.organizationId)),
-              workItems: (await Promise.all(clientPrincipal.organizationIds.map((organizationId) => workItems.listByOrganization(organizationId)))).flat()
-            }
-          : { machines: await store.listMachines(), sessions: await store.listSessions(), shippingRuns: store.listShippingRuns() };
-        peer.send(encodeMessage({ type: "state.snapshot", ...state }));
         peer.on("close", () => clientSockets.delete(peer));
+        if (eventFanout && Number.isSafeInteger(clientCursor)) void replayClient(peer, clientState, clientCursor);
+        else void resyncClient(peer, clientState);
         return;
       }
       let machineId;
-      peer.on("message", async (raw) => {
+      peer.on("message", (raw) => {
+        const messageTask = (async () => {
         try {
           if (peer.closed) return;
           const msg = decodeMessage(raw);
@@ -488,18 +918,37 @@ export async function createControlPlane() {
           if (msg.type === "daemon.session.event") {
             const current = await store.getSession(msg.sessionId);
             if (!current || current.machineId !== machineId || (daemonPrincipal.kind === "machine" && current.organizationId !== daemonPrincipal.organizationId)) return;
-            const session = await store.addEvent(msg.sessionId, msg.event); broadcast({ type: "session.updated", session }); return;
+            const session = await store.addEvent(msg.sessionId, msg.event);
+            broadcast({ type: "session.updated", session });
+            const verification = await capabilityVerifications.updateFromSessionEvent(msg.sessionId, msg.event);
+            if (verification) broadcast({ type: "capability.verification.updated", capabilityVerification: verification });
+            return;
           }
           if (msg.type === "daemon.shipping.run") {
             const run = { ...msg.run, machineId, ...(daemonPrincipal.kind === "machine" ? { organizationId: daemonPrincipal.organizationId } : {}) };
-            await store.upsertShippingRun(run); broadcast({ type: "shipping.run.updated", run }); return;
+            const persistedRun = daemonPrincipal.kind === "machine"
+              ? await store.updateShippingRunFromMachine(run)
+              : await store.upsertShippingRun(run);
+            if (persistedRun) broadcast({ type: "shipping.run.updated", run: persistedRun }); return;
+          }
+          if (msg.type === "daemon.command.ack") {
+            await commandRouter?.acknowledge(machineId, msg);
+            return;
           }
         } catch (error) { console.warn("[api] invalid daemon message", error.message); }
+        })();
+        pendingDaemonMessageTasks.add(messageTask);
+        void messageTask.finally(() => pendingDaemonMessageTasks.delete(messageTask));
       });
-      peer.on("close", async () => {
-        if (!machineId || daemonSockets.get(machineId) !== peer) return;
-        daemonSockets.delete(machineId);
-        const machine = await store.markMachineOffline(machineId); if (machine) broadcast({ type: "machine.updated", machine });
+      peer.on("close", () => {
+        const closeTask = (async () => {
+          if (!machineId || daemonSockets.get(machineId) !== peer) return;
+          daemonSockets.delete(machineId);
+          const machine = await store.markMachineOffline(machineId);
+          if (machine) broadcast({ type: "machine.updated", machine });
+        })().catch((error) => console.warn("[api] machine disconnect update failed", error.message));
+        pendingDaemonCloseTasks.add(closeTask);
+        void closeTask.finally(() => pendingDaemonCloseTasks.delete(closeTask));
       });
       peer.on("error", (error) => console.warn("[api] websocket peer error", error.message));
     })().catch(() => socket.destroy());
@@ -508,11 +957,18 @@ export async function createControlPlane() {
   return {
     server, store,
     listen: () => new Promise((resolve) => server.listen(port, host, resolve)),
-    close: () => new Promise((resolve) => {
+    close: async () => {
+      const serverClosed = new Promise((resolve) => server.close(resolve));
+      clearInterval(machineStaleTimer);
+      await commandRouter?.close();
       for (const peer of daemonSockets.values()) peer.close(1001, "server_shutdown");
       for (const peer of clientSockets.keys()) peer.close(1001, "server_shutdown");
-      server.close(resolve);
-    })
+      await serverClosed;
+      while (pendingDaemonCloseTasks.size || pendingDaemonMessageTasks.size) {
+        await Promise.all([...pendingDaemonCloseTasks, ...pendingDaemonMessageTasks]);
+      }
+      await eventFanout?.close();
+    }
   };
 }
 
@@ -533,7 +989,12 @@ function isUserScopedRoute(pathname) {
     || pathname === "/api/organizations" || /^\/api\/organizations\/[^/]+\/invitations$/.test(pathname)
     || /^\/api\/organizations\/[^/]+\/machine-credentials(?:\/[^/]+(?:\/rotate)?)?$/.test(pathname)
     || pathname === "/api/machines" || pathname === "/api/sessions" || /^\/api\/sessions\/[^/]+(?:\/messages|\/interrupt)?$/.test(pathname)
-    || pathname === "/api/work-items" || /^\/api\/work-items\/[^/]+(?:\/events|\/transitions)?$/.test(pathname);
+    || pathname === "/api/capabilities" || /^\/api\/capabilities\/[^/]+$/.test(pathname)
+    || pathname === "/api/capability-verifications" || /^\/api\/capability-verifications\/[^/]+(?:\/interrupt)?$/.test(pathname)
+    || pathname === "/api/shipping/example" || pathname === "/api/shipping/runs" || /^\/api\/shipping\/runs\/[^/]+$/.test(pathname)
+    || pathname === "/api/work-items" || /^\/api\/work-items\/[^/]+(?:\/events|\/transitions|\/tasks)?$/.test(pathname)
+    || pathname === "/api/tasks" || /^\/api\/tasks\/[^/]+(?:\/events|\/runs)?$/.test(pathname)
+    || /^\/api\/runs\/[^/]+(?:\/events|\/transitions)?$/.test(pathname);
 }
 function isMachineScopedRoute(method, pathname) {
   return method === "GET" && /^\/api\/sessions\/[^/]+$/.test(pathname);

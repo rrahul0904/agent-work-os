@@ -4,11 +4,14 @@ import path from "node:path";
 import pg from "pg";
 import { DomainValidationError, assertCanonicalId, assertNewWorkItem, canonicalDigest, createCanonicalId, transitionWorkItem, workItemCreateDigest } from "../../../packages/domain/src/index.js";
 import { IdempotencyConflictError, OptimisticConcurrencyError } from "./work-item-store.js";
+import { insertDaemonCommand } from "./daemon-command-outbox.js";
 
 const { Pool } = pg;
 const STATE_KEY = "global";
 const MIGRATION_URL = new URL("../../../migrations/001_durable_state.sql", import.meta.url);
 const MACHINE_SESSION_MIGRATION_URL = new URL("../../../migrations/005_tenant_machines_sessions.sql", import.meta.url);
+const SHIPPING_RUN_MIGRATION_URL = new URL("../../../migrations/006_tenant_shipping_runs.sql", import.meta.url);
+const REALTIME_EVENT_MIGRATION_URL = new URL("../../../migrations/007_realtime_events.sql", import.meta.url);
 
 export class JsonStore {
   constructor(filePath) {
@@ -55,15 +58,44 @@ export class JsonStore {
     await this.#persist();
   }
 
-  async initializeMachineSessionStore() {
-    if (!this.pool) return;
+  async initializeMachineSessionStore(staleAfterMs = 45_000) {
+    if (!this.pool) return [];
     await this.pool.query(await readFile(MACHINE_SESSION_MIGRATION_URL, "utf8"));
-    await this.pool.query(
-      `UPDATE agent_work_os_machines_v1
-       SET status = 'offline',
-           record = jsonb_set(jsonb_set(record, '{status}', '"offline"'::jsonb), '{lastSeenAt}', to_jsonb(CURRENT_TIMESTAMP::text), true),
-           updated_at = CURRENT_TIMESTAMP`
-    );
+    return this.markStaleMachines(staleAfterMs);
+  }
+
+  async markStaleMachines(staleAfterMs = 45_000) {
+    if (!Number.isFinite(staleAfterMs) || staleAfterMs < 1) throw new Error("machine_stale_timeout_invalid");
+    if (this.pool) {
+      const result = await this.pool.query(
+        `UPDATE agent_work_os_machines_v1
+         SET status = 'offline',
+             record = jsonb_set(record, '{status}', '"offline"'::jsonb),
+             updated_at = CURRENT_TIMESTAMP
+         WHERE status = 'online' AND updated_at < CURRENT_TIMESTAMP - ($1 * INTERVAL '1 millisecond')
+         RETURNING record`,
+        [staleAfterMs]
+      );
+      return result.rows.map((row) => row.record);
+    }
+    const stale = [];
+    for (const machine of Object.values(this.state.machines)) {
+      const lastSeen = Date.parse(machine.lastSeenAt ?? "");
+      if (machine.status === "online" && Number.isFinite(lastSeen) && Date.now() - lastSeen > staleAfterMs) {
+        machine.status = "offline";
+        stale.push(machine);
+      }
+    }
+    if (stale.length) await this.#persist();
+    return stale;
+  }
+
+  async initializeShippingRunStore() {
+    if (this.pool) await this.pool.query(await readFile(SHIPPING_RUN_MIGRATION_URL, "utf8"));
+  }
+
+  async initializeRealtimeEventStore() {
+    if (this.pool) await this.pool.query(await readFile(REALTIME_EVENT_MIGRATION_URL, "utf8"));
   }
 
   listMachines() {
@@ -98,7 +130,24 @@ export class JsonStore {
     ).then((result) => result.rows.map((row) => row.record));
     return Object.values(this.state.sessions).filter((session) => session.organizationId === organizationId).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
-  listShippingRuns() { return Object.values(this.state.shippingRuns).sort((a, b) => String(b.updatedAt ?? b.createdAt ?? "").localeCompare(String(a.updatedAt ?? a.createdAt ?? ""))); }
+  listShippingRuns() {
+    if (this.pool) return this.pool.query("SELECT record FROM agent_work_os_shipping_runs_v1 ORDER BY updated_at DESC, run_id")
+      .then((result) => {
+        const runs = result.rows.map((row) => row.record);
+        const normalizedIds = new Set(runs.map((run) => run.runId));
+        const legacyRuns = Object.values(this.state.shippingRuns).filter((run) => !normalizedIds.has(run.runId));
+        return [...runs, ...legacyRuns].sort((a, b) => String(b.updatedAt ?? b.createdAt ?? "").localeCompare(String(a.updatedAt ?? a.createdAt ?? "")));
+      });
+    return Object.values(this.state.shippingRuns).sort((a, b) => String(b.updatedAt ?? b.createdAt ?? "").localeCompare(String(a.updatedAt ?? a.createdAt ?? "")));
+  }
+  listShippingRunsByOrganization(organizationId) {
+    if (this.pool) return this.pool.query(
+      "SELECT record FROM agent_work_os_shipping_runs_v1 WHERE organization_id = $1 ORDER BY updated_at DESC, run_id",
+      [organizationId]
+    ).then((result) => result.rows.map((row) => row.record));
+    return Object.values(this.state.shippingRuns).filter((run) => run.organizationId === organizationId)
+      .sort((a, b) => String(b.updatedAt ?? b.createdAt ?? "").localeCompare(String(a.updatedAt ?? a.createdAt ?? "")));
+  }
   getMachine(id) {
     if (this.pool) return this.pool.query("SELECT record FROM agent_work_os_machines_v1 WHERE machine_id = $1", [id]).then((result) => {
       const normalized = result.rows[0]?.record;
@@ -115,7 +164,14 @@ export class JsonStore {
     });
     return this.state.sessions[id];
   }
-  getShippingRun(id) { return this.state.shippingRuns[id]; }
+  getShippingRun(id, organizationId = null) {
+    if (this.pool) return this.pool.query(
+      `SELECT record FROM agent_work_os_shipping_runs_v1 WHERE run_id = $1${organizationId ? " AND organization_id = $2" : ""}`,
+      organizationId ? [id, organizationId] : [id]
+    ).then((result) => result.rows[0]?.record ?? (organizationId ? null : this.state.shippingRuns[id] ?? null));
+    const run = this.state.shippingRuns[id];
+    return run && (!organizationId || run.organizationId === organizationId) ? run : null;
+  }
   getWorkItem(id, organizationId) {
     const item = this.state.workItems[id];
     return item?.organizationId === organizationId ? structuredClone(item) : null;
@@ -241,6 +297,39 @@ export class JsonStore {
     else await this.#persist();
     return session;
   }
+  async createSessionWithCommand(session, command) {
+    if (!this.pool) throw new Error("transactional_daemon_outbox_requires_postgres");
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      if (session.organizationId) {
+        const result = await client.query(
+          `INSERT INTO agent_work_os_sessions_v1
+             (session_id, organization_id, machine_id, created_by, status, record, created_at, updated_at)
+           SELECT $1, $2, $3, $4, $5, $6::jsonb, $7, $8
+           FROM agent_work_os_machines_v1 AS machine
+           WHERE machine.machine_id = $3 AND machine.organization_id = $2 AND machine.status = 'online'
+           RETURNING record`,
+          [session.id, session.organizationId, session.machineId, session.createdBy ?? null, session.status,
+            JSON.stringify(session), session.createdAt, session.updatedAt]
+        );
+        if (!result.rowCount) throw Object.assign(new Error("machine_not_available_in_organization"), { code: "machine_not_available_in_organization" });
+      } else {
+        await client.query(
+          "SELECT 1 FROM agent_work_os_state_v1 WHERE state_key = $1 FOR UPDATE",
+          [STATE_KEY]
+        );
+        await this.#persistLegacyRecord(client, "sessions", session.id, session);
+      }
+      await insertDaemonCommand(client, session.machineId, command);
+      await client.query("COMMIT");
+      if (!session.organizationId) this.state.sessions[session.id] = structuredClone(session);
+      return session;
+    } catch (error) {
+      try { await client.query("ROLLBACK"); } catch {}
+      throw error;
+    } finally { client.release(); }
+  }
   async addMessage(id, message) {
     if (this.pool) {
       const normalized = await this.#updateSession(id, (session) => {
@@ -254,10 +343,60 @@ export class JsonStore {
     }
     const s = this.#session(id); s.messages.push(message); s.updatedAt = new Date().toISOString(); await this.#persist(); return s;
   }
+  async addMessageWithCommand(id, message, command) {
+    if (!this.pool) throw new Error("transactional_daemon_outbox_requires_postgres");
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const selected = await client.query("SELECT record FROM agent_work_os_sessions_v1 WHERE session_id = $1 FOR UPDATE", [id]);
+      let saved;
+      if (selected.rows[0]) {
+        const session = structuredClone(selected.rows[0].record);
+        session.messages ??= [];
+        session.messages.push(message);
+        session.updatedAt = new Date().toISOString();
+        const result = await client.query(
+          "UPDATE agent_work_os_sessions_v1 SET record = $1::jsonb, updated_at = $2 WHERE session_id = $3 RETURNING record",
+          [JSON.stringify(session), session.updatedAt, id]
+        );
+        saved = result.rows[0].record;
+      } else {
+        const legacyRow = await client.query(
+          "SELECT payload #> ARRAY['sessions', $1] AS record FROM agent_work_os_state_v1 WHERE state_key = $2 FOR UPDATE",
+          [id, STATE_KEY]
+        );
+        const legacy = legacyRow.rows[0]?.record ?? this.state.sessions[id];
+        if (!legacy || legacy.organizationId) {
+          await client.query("COMMIT");
+          return null;
+        }
+        saved = structuredClone(legacy);
+        saved.messages ??= [];
+        saved.messages.push(message);
+        saved.updatedAt = new Date().toISOString();
+        await this.#persistLegacyRecord(client, "sessions", id, saved);
+      }
+      await insertDaemonCommand(client, saved.machineId, command);
+      await client.query("COMMIT");
+      if (!selected.rows[0]) this.state.sessions[id] = structuredClone(saved);
+      return saved;
+    } catch (error) {
+      try { await client.query("ROLLBACK"); } catch {}
+      throw error;
+    } finally { client.release(); }
+  }
   async addEvent(id, event) {
     if (this.pool) {
       const normalized = await this.#updateSession(id, (session) => {
         session.events ??= [];
+        const existingCommandEvent = event.commandId && session.events.find((existing) => existing.commandId === event.commandId);
+        if (existingCommandEvent) {
+          if (existingCommandEvent.kind === "status" && session.status !== existingCommandEvent.status) {
+            session.status = existingCommandEvent.status;
+            session.updatedAt = new Date().toISOString();
+          }
+          return session;
+        }
         session.events.push(event);
         session.updatedAt = new Date().toISOString();
         if (event.kind === "status") session.status = event.status;
@@ -271,7 +410,17 @@ export class JsonStore {
       if (normalized) return normalized;
       if (!this.state.sessions[id] || this.state.sessions[id].organizationId) return null;
     }
-    const s = this.#session(id); s.events.push(event); s.updatedAt = new Date().toISOString();
+    const s = this.#session(id);
+    const existingCommandEvent = event.commandId && s.events.find((existing) => existing.commandId === event.commandId);
+    if (existingCommandEvent) {
+      if (existingCommandEvent.kind === "status" && s.status !== existingCommandEvent.status) {
+        s.status = existingCommandEvent.status;
+        s.updatedAt = new Date().toISOString();
+        await this.#persist();
+      }
+      return s;
+    }
+    s.events.push(event); s.updatedAt = new Date().toISOString();
     if (event.kind === "status") s.status = event.status;
     if (event.kind === "thread") s.nativeSessionId = event.nativeSessionId;
     if (event.kind === "text" && event.text?.trim()) s.messages.push({ id: crypto.randomUUID(), role: "assistant", text: event.text, createdAt: event.at });
@@ -287,6 +436,7 @@ export class JsonStore {
   }
   async upsertShippingRun(run) {
     if (!run?.runId) throw new Error("shipping_run_id_required");
+    if (this.pool && run.organizationId) return this.#upsertTenantShippingRun(run);
     if (!this.pool) {
       this.state.shippingRuns[run.runId] = structuredClone(run);
       await this.#persist();
@@ -302,7 +452,103 @@ export class JsonStore {
     }
   }
 
-  async #writeShippingRun(run) {
+  async upsertShippingRunWithCommand(run, command) {
+    if (!run?.runId) throw new Error("shipping_run_id_required");
+    if (!this.pool) throw new Error("transactional_daemon_outbox_requires_postgres");
+    if (run.organizationId) return this.#upsertTenantShippingRun(run, { command });
+    const priorWrite = this.shippingRunWriteChains.get(run.runId) ?? Promise.resolve();
+    const pending = priorWrite.catch(() => {}).then(() => this.#writeShippingRun(run, command));
+    this.shippingRunWriteChains.set(run.runId, pending);
+    try { return await pending; }
+    finally { if (this.shippingRunWriteChains.get(run.runId) === pending) this.shippingRunWriteChains.delete(run.runId); }
+  }
+
+  async updateShippingRunFromMachine(run) {
+    if (!run?.runId || !run.organizationId || !run.machineId) return null;
+    if (!this.pool) {
+      const current = this.state.shippingRuns[run.runId];
+      if (!current || current.organizationId !== run.organizationId || current.machineId !== run.machineId) return null;
+      return this.upsertShippingRun(run);
+    }
+    return this.#upsertTenantShippingRun(run, { allowInsert: false });
+  }
+
+  async #upsertTenantShippingRun(run, { allowInsert = true, command = null } = {}) {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const selected = await client.query(
+        "SELECT organization_id, machine_id, record FROM agent_work_os_shipping_runs_v1 WHERE run_id = $1 FOR UPDATE",
+        [run.runId]
+      );
+      if (selected.rows[0] && selected.rows[0].organization_id !== run.organizationId) {
+        throw Object.assign(new Error("shipping_run_organization_mismatch"), { code: "shipping_run_organization_mismatch", statusCode: 409 });
+      }
+      if (selected.rows[0] && selected.rows[0].machine_id !== run.machineId) {
+        throw Object.assign(new Error("shipping_run_machine_mismatch"), { code: "shipping_run_machine_mismatch", statusCode: 409 });
+      }
+      if (!selected.rows[0] && !allowInsert) {
+        await client.query("COMMIT");
+        return null;
+      }
+      const clock = await client.query("SELECT clock_timestamp() AS now");
+      const now = Date.parse(clock.rows[0].now);
+      const updatedAt = new Date(now).toISOString();
+      const currentRun = selected.rows[0]?.record;
+      const persistedRun = currentRun
+        ? {
+            ...currentRun,
+            ...run,
+            runId: currentRun.runId,
+            organizationId: currentRun.organizationId,
+            machineId: currentRun.machineId,
+            createdBy: currentRun.createdBy,
+            createdAt: currentRun.createdAt,
+            projectId: currentRun.projectId,
+            releaseVersion: currentRun.releaseVersion,
+            contractDigest: currentRun.contractDigest,
+            updatedAt
+          }
+        : { ...run, updatedAt };
+      const saved = selected.rows[0]
+        ? await client.query(
+            `WITH timestamped AS (
+               SELECT GREATEST(clock_timestamp(), existing.updated_at + INTERVAL '1 millisecond') AS next_updated_at
+               FROM agent_work_os_shipping_runs_v1 AS existing
+               WHERE existing.run_id = $3
+               FOR UPDATE
+             )
+             UPDATE agent_work_os_shipping_runs_v1 AS shipping
+             SET status = $1,
+                 updated_at = timestamped.next_updated_at,
+                 record = jsonb_set(
+                   $2::jsonb,
+                   '{updatedAt}',
+                   to_jsonb(to_char(timestamped.next_updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')),
+                   true
+                 )
+             FROM timestamped
+             WHERE shipping.run_id = $3 AND shipping.organization_id = $4
+             RETURNING shipping.record`,
+            [persistedRun.state ?? "unknown", JSON.stringify(persistedRun), run.runId, run.organizationId]
+          )
+        : await client.query(
+            `INSERT INTO agent_work_os_shipping_runs_v1
+               (run_id, organization_id, machine_id, status, record, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7) RETURNING record`,
+            [run.runId, run.organizationId, run.machineId, persistedRun.state ?? "unknown", JSON.stringify(persistedRun), run.createdAt ?? updatedAt, updatedAt]
+          );
+      if (command) await insertDaemonCommand(client, run.machineId, command);
+      await client.query("COMMIT");
+      return saved.rows[0].record;
+    } catch (error) {
+      try { await client.query("ROLLBACK"); } catch {}
+      if (error.code === "23505") throw Object.assign(new Error("shipping_run_exists"), { code: "shipping_run_exists", statusCode: 409 });
+      throw error;
+    } finally { client.release(); }
+  }
+
+  async #writeShippingRun(run, command = null) {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
@@ -324,6 +570,7 @@ export class JsonStore {
       const persistedRun = { ...run, updatedAt };
       await this.#persistLegacyRecord(client, "shippingRuns", run.runId, persistedRun);
       await this.#persistLegacyRecord(client, "_shippingRunUpdatedAt", run.runId, updatedAt);
+      if (command) await insertDaemonCommand(client, run.machineId, command);
       await client.query("COMMIT");
       this.state.shippingRuns[run.runId] = structuredClone(persistedRun);
       return this.state.shippingRuns[run.runId];
