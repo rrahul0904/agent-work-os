@@ -12,16 +12,24 @@
       "effort": 1,
       "risk": 2,
       "blockers": [
-        { "code": "BLOCKED_PAYMENT", "message": "Hosted Railway provisioning is blocked because the account trial has expired." }
+        {
+          "code": "BLOCKED_PAYMENT",
+          "message": "Hosted Railway provisioning is blocked because the account trial has expired."
+        }
       ],
       "nextAction": "Use the shipped local product via `npm run product`; enable a long-lived hosting plan to publish the hosted control plane.",
-      "evidence": ["Shipping Console v1 merged", "one-command product acceptance PASS", "local release receipt recorded", "post-merge CI PASS"],
+      "evidence": [
+        "Shipping Console v1 merged",
+        "one-command product acceptance PASS",
+        "local release receipt recorded",
+        "post-merge CI PASS"
+      ],
       "updatedAt": "2026-10-08T15:39:46Z"
     },
     {
       "id": "learn-anything",
       "name": "Learn Anything Studio",
-      "repository": "rrahul0904/agent-work-os",
+      "repository": "rrahul0904/re-claudemy-learn-anything",
       "category": "product",
       "status": "BLOCKED",
       "readiness": 90,
@@ -29,11 +37,26 @@
       "effort": 2,
       "risk": 2,
       "blockers": [
-        { "code": "BLOCKED_HOSTING_QUOTA", "message": "Vercel rejected the fresh deployment because the Hobby API deployment allowance exceeded 100 deployments for the day; the isolated learn-anything-studio project exists but has no deployment yet." },
-        { "code": "BLOCKED_PAYMENT", "message": "Railway fallback provisioning is unavailable because the workspace trial has expired." }
+        {
+          "code": "BLOCKED_HOSTING_QUOTA",
+          "message": "Vercel rejected the fresh deployment because the Hobby API deployment allowance exceeded 100 deployments for the day; the isolated learn-anything-studio project exists but has no deployment yet."
+        },
+        {
+          "code": "BLOCKED_PAYMENT",
+          "message": "Railway fallback provisioning is unavailable because the workspace trial has expired."
+        }
       ],
-      "nextAction": "After the Vercel deployment allowance resets (or plan capacity is restored), deploy current main to project prj_F2i0nKsFH0n3cjlZhjd1Omwyb0Rn, verify /learn-anything/ over HTTPS against the exact SHA, run browser UAT, then execute one full evidence-backed course through a connected Agent Work OS runtime.",
-      "evidence": ["Claudemy target/source investigation captured", "provider-neutral Learn Anything skill implemented", "course evidence validator and CI tests added", "Learning Studio web surface implemented", "REA comparison dossier recorded", "PR #176 CI PASS at 014e0f367c265368fba9d366081589b8fc6b5633", "product merged to main as 1a2c9458748d031c27c298034e68d291741dd58d", "Vercel and Railway deployment blockers recorded in deployment receipt"],
+      "nextAction": "Integrate the independent Learn Anything Studio repository through an explicit Agent Work OS runtime contract; deploy and verify the product from its own repository.",
+      "evidence": [
+        "Claudemy target/source investigation captured",
+        "provider-neutral Learn Anything skill implemented",
+        "course evidence validator and CI tests added",
+        "Learning Studio web surface implemented",
+        "REA comparison dossier recorded",
+        "PR #176 CI PASS at 014e0f367c265368fba9d366081589b8fc6b5633",
+        "product merged to main as 1a2c9458748d031c27c298034e68d291741dd58d",
+        "Vercel and Railway deployment blockers recorded in deployment receipt"
+      ],
       "updatedAt": "2026-10-14T05:30:00Z"
     },
     {
@@ -48,7 +71,11 @@
       "risk": 1,
       "blockers": [],
       "nextAction": "Monitor production integrity and use the release as the factory reference implementation.",
-      "evidence": ["0.7.0 exact-SHA production release", "Preview and production readiness PASS", "production-integrity PASS"],
+      "evidence": [
+        "0.7.0 exact-SHA production release",
+        "Preview and production readiness PASS",
+        "production-integrity PASS"
+      ],
       "updatedAt": "2026-10-07T18:01:26Z"
     },
     {
@@ -63,7 +90,11 @@
       "risk": 2,
       "blockers": [],
       "nextAction": "Finish the Memory Studio release path: export/recipient flow, hosted verification, and human emotional UAT.",
-      "evidence": ["Memory Graph slice", "intent-specific Story Plan", "local Memory Studio PR #28"],
+      "evidence": [
+        "Memory Graph slice",
+        "intent-specific Story Plan",
+        "local Memory Studio PR #28"
+      ],
       "updatedAt": "2026-10-06T03:47:42Z"
     },
     {
@@ -77,11 +108,21 @@
       "effort": 3,
       "risk": 3,
       "blockers": [
-        { "code": "BLOCKED_CREDENTIAL", "message": "Hosted Preview verification needs usable protected-preview access." },
-        { "code": "BLOCKED_PERMISSION", "message": "Independent human review remains required for the donor-suite release." }
+        {
+          "code": "BLOCKED_CREDENTIAL",
+          "message": "Hosted Preview verification needs usable protected-preview access."
+        },
+        {
+          "code": "BLOCKED_PERMISSION",
+          "message": "Independent human review remains required for the donor-suite release."
+        }
       ],
       "nextAction": "Restore authenticated Preview verification, complete independent review, then continue question-bank QA/promotion.",
-      "evidence": ["24 exact-head checks green on donor-suite candidate", "exact-SHA Preview deployed", "60k-question draft corpus materialized in PR #59"],
+      "evidence": [
+        "24 exact-head checks green on donor-suite candidate",
+        "exact-SHA Preview deployed",
+        "60k-question draft corpus materialized in PR #59"
+      ],
       "updatedAt": "2026-10-08T03:53:38Z"
     }
   ]
